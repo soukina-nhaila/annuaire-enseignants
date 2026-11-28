@@ -14,4 +14,5 @@ services:
       - "host.docker.internal:host-gateway"
     volumes:
       - ./objects/annuaire.cfg:/opt/nagios/etc/conf.d/annuaire.cfg:ro
+      - ./objects/localhost.cfg:/opt/nagios/etc/objects/localhost.cfg:ro
     restart: unless-stopped
