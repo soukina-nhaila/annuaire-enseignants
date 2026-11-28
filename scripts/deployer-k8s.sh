@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Déploie sur le cluster Kubernetes local les images publiées sur GHCR.
+# Deploie sur le cluster Kubernetes local les images publiees sur GHCR.
 # Usage : bash scripts/deployer-k8s.sh <tag_image> [prefixe_registre]
 # Exemple : bash scripts/deployer-k8s.sh "sha-$(git rev-parse HEAD)"
 set -e
 
-TAG="${1:?Tag d'image requis, ex. sha-<commit>}"
+TAG="${1:?Tag image requis, ex. sha-COMMIT}"
 PREFIXE="${2:-ghcr.io/soukina-nhaila}"
 NS="annuaire"
 
