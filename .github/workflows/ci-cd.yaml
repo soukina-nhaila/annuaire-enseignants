@@ -1,0 +1,191 @@
+name: CI/CD
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*.*.*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # ---------------------------------------------------------------- CI : API
+  test-api:
+    name: Tests de l'API (pytest)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Récupération du code
+        uses: actions/checkout@v7
+
+      - name: Installation de Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: api/requirements-dev.txt
+
+      - name: Installation des dépendances
+        working-directory: api
+        run: python -m pip install -r requirements-dev.txt
+
+      - name: Tests unitaires
+        working-directory: api
+        run: python -m pytest -v
+
+  # ------------------------------------------------------------ CI : frontend
+  test-frontend:
+    name: Tests et build du frontend
+    runs-on: ubuntu-latest
+    steps:
+      - name: Récupération du code
+        uses: actions/checkout@v7
+
+      - name: Installation de Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Installation des dépendances
+        working-directory: frontend
+        run: npm ci
+
+      - name: Tests (Vitest)
+        working-directory: frontend
+        run: npm test
+
+      - name: Build de production
+        working-directory: frontend
+        run: npm run build
+
+  # --------------- CD : déploiement dans un cluster Kubernetes éphémère (kind)
+  kubernetes:
+    name: Déploiement Kubernetes (cluster éphémère kind)
+    needs: [test-api, test-frontend]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Récupération du code
+        uses: actions/checkout@v7
+
+      - name: Création du cluster kind
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: annuaire-ci
+
+      - name: Construction des images et chargement dans le cluster
+        run: |
+          docker build -t annuaire-api:1.0.0 ./api
+          docker build -t annuaire-frontend:1.0.0 ./frontend
+          kind load docker-image annuaire-api:1.0.0 annuaire-frontend:1.0.0 --name annuaire-ci
+
+      - name: Installation de NGINX Ingress Controller
+        run: bash scripts/installer-ingress.sh
+
+      - name: Déploiement de l'application (namespace, ConfigMap, Deployments, Services, Ingress)
+        run: |
+          kubectl apply -f kubernetes/namespace.yaml
+          bash scripts/generer-configmap.sh
+          kubectl apply -f kubernetes/configmap.yaml
+          kubectl apply -f kubernetes/api-deployment.yaml -f kubernetes/api-service.yaml
+          kubectl apply -f kubernetes/frontend-deployment.yaml -f kubernetes/frontend-service.yaml
+          kubectl apply -f kubernetes/ingress.yaml
+          kubectl rollout status deployment/api -n annuaire --timeout=180s
+          kubectl rollout status deployment/frontend -n annuaire --timeout=180s
+          kubectl get pods,svc,ingress -n annuaire
+
+      - name: Tests de bout en bout via l'Ingress, puis passage à 3 réplicas
+        run: |
+          echo "127.0.0.1 annuaire.local" | sudo tee -a /etc/hosts
+          kubectl port-forward -n nginx-ingress svc/nginx-ingress 8080:80 > /tmp/port-forward.log 2>&1 &
+          for i in $(seq 1 30); do
+            if curl -s -o /dev/null http://annuaire.local:8080/; then break; fi
+            sleep 2
+          done
+
+          echo "=== Etat initial : 2 réplicas ==="
+          kubectl get pods -n annuaire -l app=api
+          bash scripts/test-ingress.sh http://annuaire.local:8080
+          bash scripts/test-load-balancing.sh http://annuaire.local:8080 60
+
+          echo "=== Passage à 3 réplicas ==="
+          kubectl scale deployment api --replicas=3 -n annuaire
+          kubectl rollout status deployment/api -n annuaire --timeout=120s
+          sleep 10
+          kubectl get pods -n annuaire -l app=api -o wide
+          bash scripts/test-load-balancing.sh http://annuaire.local:8080 90
+
+      - name: Diagnostic en cas d'échec
+        if: failure()
+        run: |
+          kubectl get pods -A -o wide || true
+          kubectl get events -A --sort-by=.lastTimestamp | tail -40 || true
+          kubectl logs -n nginx-ingress deployment/nginx-ingress --tail=40 || true
+          kubectl logs deployment/api -n annuaire --tail=40 || true
+
+  # ------------------------------------------ Images Docker + publication GHCR
+  docker:
+    name: Image Docker ${{ matrix.image }}
+    needs: [test-api, test-frontend]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: annuaire-api
+            context: api
+          - image: annuaire-frontend
+            context: frontend
+    steps:
+      - name: Récupération du code
+        uses: actions/checkout@v7
+
+      - name: Configuration de Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Connexion à GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Calcul des tags et labels
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=sha,format=long
+            type=semver,pattern={{version}}
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Construction (et publication hors Pull Request)
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ matrix.context }}
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Résumé des tags publiés
+        if: github.event_name != 'pull_request'
+        run: |
+          echo "### Image ${{ matrix.image }}" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          echo "${{ steps.meta.outputs.tags }}" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
